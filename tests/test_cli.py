@@ -25,6 +25,8 @@ class CliTests(unittest.TestCase):
         self.config_patch = patch.object(cli, "config_path", return_value=self.settings)
         self.config_patch.start()
         self.addCleanup(self.config_patch.stop)
+        self.enterContext(patch("ytmp.logs.log_path", return_value=self.root / "logs" / "ytmp.log"))
+        self.enterContext(patch.object(cli, "log_path", return_value=self.root / "logs" / "ytmp.log"))
         self.stdout = io.StringIO()
         self.stderr = io.StringIO()
         self.enterContext(contextlib.redirect_stdout(self.stdout))
@@ -44,7 +46,8 @@ class CliTests(unittest.TestCase):
             download.assert_called_once_with([URL], folder, "best")
 
     def test_interactive_link_and_format_reprompt(self):
-        with patch("builtins.input", side_effect=["bad link", URL, "bad format", "2"]), \
+        with patch("builtins.input", side_effect=["bad link", URL]), \
+                patch.object(cli, "select_format", return_value="1080p"), \
                 patch.object(cli, "download", return_value=0) as download:
             self.assertEqual(cli.main([]), 0)
         self.assertEqual(download.call_args.args[0], [URL])
@@ -54,7 +57,7 @@ class CliTests(unittest.TestCase):
         path = self.root / "links.txt"
         path.write_text("\ufeff# список\n\nhttps://youtu.be/BaW_jenozKc\n"
                         + URL + "&list=PL123\n" + SECOND_URL + "\n", encoding="utf-8")
-        with patch("builtins.input", return_value="3") as prompt, \
+        with patch.object(cli, "select_format", return_value="mp3") as prompt, \
                 patch.object(cli, "download", return_value=0) as download:
             self.assertEqual(cli.main(["-i", str(path)]), 0)
         prompt.assert_called_once()
@@ -116,9 +119,7 @@ class CliTests(unittest.TestCase):
         runtime = ("deno", "/fake/deno")
         with patch.object(cli, "dependency_problems", return_value=[]), \
                 patch.object(cli, "find_runtime", return_value=runtime), \
-                patch.object(cli.subprocess, "run", side_effect=[
-                    subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0),
-                ]) as run:
+                patch.object(cli, "download_one", side_effect=[1, 0]) as run:
             result = cli.download([URL, SECOND_URL], self.root / "downloads", "best")
         self.assertEqual(result, 1)
         self.assertEqual(run.call_count, 2)
@@ -127,10 +128,41 @@ class CliTests(unittest.TestCase):
     def test_interrupted_child_stops_batch(self):
         with patch.object(cli, "dependency_problems", return_value=[]), \
                 patch.object(cli, "find_runtime", return_value=("deno", "/fake/deno")), \
-                patch.object(cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 130)) as run:
+                patch.object(cli, "download_one", side_effect=KeyboardInterrupt) as run:
             with self.assertRaises(KeyboardInterrupt):
                 cli.download([URL, SECOND_URL], self.root, "mp3")
         self.assertEqual(run.call_count, 1)
+
+    def test_noninteractive_menu_explains_format_flag(self):
+        with patch("sys.stdin.isatty", return_value=False):
+            self.assertEqual(cli.main([URL]), 1)
+        self.assertIn("--format", self.stderr.getvalue())
+
+    def test_show_log_works_without_reading_config_or_creating_file(self):
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text("{")
+        self.assertEqual(cli.main(["--show-log"]), 0)
+        self.assertIn(str(self.root / "logs" / "ytmp.log"), self.stdout.getvalue())
+        self.assertFalse((self.root / "logs").exists())
+
+    def test_backend_details_and_errors_go_to_log_only(self):
+        from yt_dlp import YoutubeDL
+        from yt_dlp.utils import DownloadError
+
+        with cli.download_logger() as logger:
+            def fail(urls):
+                logger.debug("Extractor diagnostic only for the file")
+                logger.warning("Detailed warning only for the file")
+                raise DownloadError("Detailed failure only for the file")
+            with patch.object(YoutubeDL, "download", side_effect=fail):
+                result = cli.download_one(URL, self.root, "mp3", ("node", "/fake/node"), logger)
+        self.assertEqual(result, 1)
+        terminal = self.stdout.getvalue() + self.stderr.getvalue()
+        self.assertNotIn("only for the file", terminal)
+        self.assertIn("Подробности", terminal)
+        log = (self.root / "logs" / "ytmp.log").read_text(encoding="utf-8")
+        for message in ("Extractor diagnostic", "Detailed warning", "Detailed failure"):
+            self.assertIn(message, log)
 
     def test_missing_components_explained_before_creating_folder(self):
         output = self.root / "unused"

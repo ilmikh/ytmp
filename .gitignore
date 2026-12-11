@@ -18,3 +18,5 @@ downloads/
 *.webm
 *.m4a
 cookies*.txt
+*.log
+*.log.*

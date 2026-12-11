@@ -15,6 +15,8 @@ import tempfile
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
+from .logs import download_logger, log_path
+from .ui import DownloadProgress, select_format
 
 
 class UserError(Exception):
@@ -138,15 +140,10 @@ def prompt_url() -> str:
 
 
 def prompt_format() -> str:
-    print("\nКак сохранить файл? Для списка ссылок выбор применяется ко всем видео.")
-    for number, label in enumerate(FORMATS.values(), start=1):
-        print(f"  {number}. {label}")
-    choices = {"1": "best", "2": "1080p", "3": "mp3", **{key: key for key in FORMATS}}
-    while True:
-        choice = input("Выберите 1, 2 или 3: ").strip().lower()
-        if choice in choices:
-            return choices[choice]
-        print("Введите 1, 2 или 3.", file=sys.stderr)
+    try:
+        return select_format(FORMATS)
+    except ValueError as exc:
+        raise UserError(str(exc)) from exc
 
 
 def find_runtime() -> tuple[str, str] | None:
@@ -204,6 +201,35 @@ def build_command(url: str, output: Path, format_name: str, runtime: tuple[str, 
     return command
 
 
+def download_one(url: str, output: Path, format_name: str, runtime: tuple[str, str], logger) -> int:
+    from yt_dlp import YoutubeDL, parse_options
+    from yt_dlp.utils import DownloadError
+
+    # Keep one set of format/output options for both the CLI and the embedded API.
+    options = parse_options(build_command(url, output, format_name, runtime)[3:]).ydl_opts
+    with DownloadProgress() as display:
+        options.update({
+            "logger": logger, "quiet": True, "noprogress": True, "verbose": True,
+            "progress_hooks": [display.on_download],
+            "postprocessor_hooks": [display.on_postprocess],
+        })
+        try:
+            with YoutubeDL(options) as downloader:
+                result = downloader.download([url])
+        except DownloadError:
+            logger.exception("Скачивание завершилось ошибкой: %s", url)
+            result = 1
+        except KeyboardInterrupt:
+            logger.info("Скачивание отменено: %s", url)
+            raise
+    if result:
+        print("Не удалось скачать видео. Подробности — в файле лога.", file=sys.stderr)
+    else:
+        detail = f"Скачано: {display.amount}" if display.downloaded else "Файл готов"
+        print(f"Готово. {detail}.", flush=True)
+    return result
+
+
 def download(urls: list[str], output: Path, format_name: str) -> int:
     problems = dependency_problems()
     if problems:
@@ -211,20 +237,17 @@ def download(urls: list[str], output: Path, format_name: str) -> int:
     runtime = find_runtime()
     assert runtime is not None
     output.mkdir(parents=True, exist_ok=True)
-    print(f"\nПапка: {output}\nФормат: {FORMATS[format_name]}", flush=True)
+    print(f"\nПапка: {output}\nФормат: {FORMATS[format_name]}\nЛог: {log_path()}", flush=True)
     failures = 0
-    for number, url in enumerate(urls, start=1):
-        print(f"\n[{number}/{len(urls)}] {url}", flush=True)
-        result = subprocess.run(build_command(url, output, format_name, runtime), check=False)
-        if result.returncode < 0 or result.returncode == 130:
-            raise KeyboardInterrupt
-        if result.returncode != 0:
-            failures += 1
-            print(f"Не удалось скачать: {url}", file=sys.stderr, flush=True)
+    with download_logger() as logger:
+        logger.info("Начало запуска: формат=%s папка=%s видео=%d", format_name, output, len(urls))
+        for number, url in enumerate(urls, start=1):
+            print(f"\n[{number}/{len(urls)}] {url}", flush=True)
+            logger.info("Видео %d/%d: %s", number, len(urls), url)
+            if download_one(url, output, format_name, runtime, logger):
+                failures += 1
+        logger.info("Конец запуска: успешно=%d ошибок=%d", len(urls) - failures, failures)
     print(f"\nОбработано без ошибок: {len(urls) - failures}/{len(urls)}. Ошибок: {failures}.")
-    if failures:
-        print('Попробуйте обновить загрузчик: python -m pip install -U "yt-dlp[default]"',
-              file=sys.stderr)
     return 1 if failures else 0
 
 
@@ -241,7 +264,9 @@ def make_parser() -> argparse.ArgumentParser:
   ytmp --set-default-dir ~/Videos/YouTube
   ytmp --show-config
 
-Без ссылки: запрос ссылки. Без --format: меню выбора формата.
+Без ссылки: запрос ссылки. Без --format: меню, ↑/↓ — выбор, Enter — скачать.
+Вне интерактивного терминала укажите --format best, 1080p или mp3.
+При скачивании: прогресс-бар, объём данных и скорость; подробности — в файле лога.
 Файл -i: UTF-8, одна ссылка на строку; пустые строки и #комментарии пропускаются.
 Папка без настроек: ~/Downloads/ytmp. -o меняет папку только для текущего запуска.
 1080p — верхний предел; если исходник меньше, скачивается доступное качество.
@@ -260,6 +285,7 @@ Ctrl+C отменяет работу; повторный запуск продо
     actions.add_argument("--show-config", action="store_true", help="показать настройки и их расположение")
     actions.add_argument("--reset-config", action="store_true", help="сбросить настройки (скачанные файлы сохранятся)")
     actions.add_argument("--check", action="store_true", help="проверить компоненты для скачивания")
+    actions.add_argument("--show-log", action="store_true", help="показать путь к файлу подробных логов")
     parser.add_argument("--version", action="version", version=f"ytmp {__version__}", help="показать версию утилиты")
     return parser
 
@@ -267,12 +293,15 @@ Ctrl+C отменяет работу; повторный запуск продо
 def run(argv: list[str] | None = None) -> int:
     parser = make_parser()
     args = parser.parse_args(argv)
-    action = args.set_default_dir is not None or args.show_config or args.reset_config or args.check
+    action = args.set_default_dir is not None or args.show_config or args.reset_config or args.check or args.show_log
     if action and (args.url is not None or args.input is not None or args.output is not None or args.format):
         parser.error("настройки и --check запускаются отдельно от скачивания")
     if args.reset_config:
         config_path().unlink(missing_ok=True)
         print(f"Настройки сброшены. Папка по умолчанию: {default_download_dir()}")
+        return 0
+    if args.show_log:
+        print(log_path())
         return 0
     if args.check:
         problems = dependency_problems()
@@ -291,7 +320,7 @@ def run(argv: list[str] | None = None) -> int:
         return 0
     directory = absolute_path(config.get("download_dir", default_download_dir()))
     if args.show_config:
-        print(f"Файл настроек: {config_path()}\nПапка по умолчанию: {directory}")
+        print(f"Файл настроек: {config_path()}\nПапка по умолчанию: {directory}\nЛог: {log_path()}")
         return 0
     if args.output is not None:
         directory = absolute_path(args.output)

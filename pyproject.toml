@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ytmp-cli"
-version = "0.1.0"
+version = "0.2.0"
 description = "Простая утилита для скачивания видео с YouTube в MP4 и MP3"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["yt-dlp[default]>=2025.11.12"]
+dependencies = ["yt-dlp[default]>=2025.11.12", "rich>=13.9", "questionary>=2.1"]
 
 [project.scripts]
 ytmp = "ytmp.cli:main"
